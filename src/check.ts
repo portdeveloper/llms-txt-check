@@ -16,6 +16,8 @@ export interface CheckOptions {
   retries?: number;
   /** Base retry delay in ms. Default 1000. */
   retryDelayMs?: number;
+  /** URL prefixes to skip during fetching. */
+  ignore?: string[];
 }
 
 export interface UrlResult {
@@ -294,8 +296,23 @@ export async function checkText(
   const minBodyBytes = options.minBodyBytes ?? 100;
   const retries = options.retries ?? 1;
   const retryDelayMs = options.retryDelayMs ?? 1_000;
+  const ignore = options.ignore ?? [];
 
   const checked = await pool(picked, options.concurrency ?? 8, async (link) => {
+    if (ignore.some((prefix) => link.url.startsWith(prefix))) {
+      return {
+        url: link.url,
+        title: link.title,
+        line: link.line,
+        status: null,
+        contentType: "",
+        bytes: 0,
+        skipped: true,
+        skipReason: "ignored",
+        problems: [],
+      };
+    }
+
     if (isNonHttpScheme(link.url)) {
       const scheme = link.url.slice(0, link.url.indexOf(":") + 1).toLowerCase();
       return {
@@ -318,6 +335,19 @@ export async function checkText(
       } catch {
         // Unresolvable stays as-is and surfaces as a fetch-error.
       }
+    }
+    if (ignore.some((prefix) => target.url.startsWith(prefix))) {
+      return {
+        url: target.url,
+        title: target.title,
+        line: target.line,
+        status: null,
+        contentType: "",
+        bytes: 0,
+        skipped: true,
+        skipReason: "ignored",
+        problems: [],
+      };
     }
     return classify(
       target,

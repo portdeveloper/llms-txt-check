@@ -33,6 +33,12 @@ Every one of these sites had a green build while serving a broken llms.txt.
 # Check a deployed site (fetches <url>/llms.txt)
 npx llms-txt-check https://docs.example.com
 
+# Check a built static directory offline in PR CI (pre-deploy)
+npx llms-txt-check ./dist --base-url https://docs.example.com
+
+# Ignore intentional auth/API endpoints
+npx llms-txt-check https://docs.example.com --ignore https://docs.example.com/api/
+
 # Check a llms.txt URL directly
 npx llms-txt-check https://docs.example.com/llms.txt
 
@@ -73,9 +79,13 @@ console.log(report.failures);
 
 | Flag | Default | What it does |
 | --- | --- | --- |
+| `--dir <path>` | off | Validate a local build directory offline (or pass a directory directly) |
+| `--base-url <url>` | auto | Site origin/base URL for `--dir` mode (auto-detected if omitted) |
+| `--ignore <prefix>` | none | Skip URLs starting with `<prefix>` (repeatable) |
 | `--sample <n>` | all | Check at most n URLs, spread evenly across the file |
 | `--concurrency <n>` | 8 | Parallel requests |
 | `--timeout <ms>` | 15000 | Per-request timeout |
+| `--retries <n>` | 1 | Retries on transient network, 429, and 5xx errors |
 | `--lint` | off | Skip network checks, lint the file structure only |
 | `--json` | off | Machine-readable report |
 

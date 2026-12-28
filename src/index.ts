@@ -18,3 +18,4 @@ export {
   type SiteReport,
   type UrlResult,
 } from "./check.js";
+export { checkDir, type CheckDirOptions } from "./dir.js";

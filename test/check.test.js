@@ -195,3 +195,22 @@ test("checkText still catches real 404s (including dead MCP 404), HTML on .md, e
   assert.equal(byUrl("/old-redirect").finalUrl, `${baseUrl}/good.md`);
   assert.equal(report.failures.length, 6);
 });
+
+test("checkText skips URLs matching ignore prefixes without failing", async () => {
+  const md = [
+    "# Demo",
+    "",
+    "## Checks",
+    `- [Good](${baseUrl}/good.md)`,
+    `- [Missing Ignored](${baseUrl}/missing.md)`,
+  ].join("\n") + "\n";
+
+  const report = await checkText(md, `${baseUrl}/llms.txt`, {
+    ignore: [`${baseUrl}/missing`],
+    retries: 0,
+  });
+  assert.equal(report.failures.length, 0);
+  const ignored = report.checked.find((c) => c.url.endsWith("/missing.md"));
+  assert.equal(ignored.skipped, true);
+  assert.equal(ignored.skipReason, "ignored");
+});
