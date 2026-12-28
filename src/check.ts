@@ -12,6 +12,10 @@ export interface CheckOptions {
   userAgent?: string;
   /** Bodies smaller than this (in bytes, after trim) are flagged near-empty. Default 100. */
   minBodyBytes?: number;
+  /** Retries on transient errors (network/timeout, 429, 5xx). Default 1. */
+  retries?: number;
+  /** Base retry delay in ms. Default 1000. */
+  retryDelayMs?: number;
 }
 
 export interface UrlResult {
@@ -21,7 +25,13 @@ export interface UrlResult {
   status: number | null;
   contentType: string;
   bytes: number;
-  /** Empty when the URL is healthy. */
+  /** Final URL after redirects when different from `url`. */
+  finalUrl?: string;
+  /** True when the URL was intentionally skipped (e.g. mailto:, MCP endpoint). */
+  skipped?: boolean;
+  /** Explanation when `skipped` is true. */
+  skipReason?: string;
+  /** Empty when the URL is healthy or intentionally skipped. */
   problems: string[];
 }
 
@@ -37,8 +47,9 @@ export interface SiteReport {
 }
 
 const DEFAULT_UA =
-  "llms-txt-check/0.1 (+https://github.com/portdeveloper/llms-txt-check)";
+  "llms-txt-check/0.2 (+https://github.com/portdeveloper/llms-txt-check)";
 const BODY_CAP = 200_000;
+const MAX_RETRY_AFTER_MS = 5_000;
 
 interface FetchResult {
   status: number | null;
@@ -46,7 +57,21 @@ interface FetchResult {
   body: Uint8Array;
   /** URL after following redirects. */
   finalUrl: string;
+  retryAfterMs?: number;
   error?: string;
+}
+
+function parseRetryAfterMs(header: string | null): number | undefined {
+  if (!header) return undefined;
+  const seconds = Number(header.trim());
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(seconds * 1000, MAX_RETRY_AFTER_MS);
+  }
+  const dateMs = Date.parse(header);
+  if (!Number.isNaN(dateMs)) {
+    return Math.min(Math.max(0, dateMs - Date.now()), MAX_RETRY_AFTER_MS);
+  }
+  return undefined;
 }
 
 async function fetchUrl(
@@ -68,6 +93,7 @@ async function fetchUrl(
       contentType: res.headers.get("content-type") ?? "",
       body: buf.slice(0, BODY_CAP),
       finalUrl: res.url || url,
+      retryAfterMs: parseRetryAfterMs(res.headers.get("retry-after")),
     };
   } catch (err) {
     return {
@@ -82,6 +108,30 @@ async function fetchUrl(
   }
 }
 
+function isTransient(res: FetchResult): boolean {
+  if (res.status === null) return true;
+  if (res.status === 429) return true;
+  return res.status >= 500 && res.status <= 599;
+}
+
+async function fetchWithRetry(
+  url: string,
+  timeoutMs: number,
+  userAgent: string,
+  retries: number,
+  retryDelayMs: number
+): Promise<FetchResult> {
+  let res = await fetchUrl(url, timeoutMs, userAgent);
+  for (let attempt = 0; attempt < retries && isTransient(res); attempt++) {
+    const delay = res.retryAfterMs ?? retryDelayMs * (attempt + 1);
+    if (delay > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+    res = await fetchUrl(url, timeoutMs, userAgent);
+  }
+  return res;
+}
+
 function bodyText(body: Uint8Array): string {
   return new TextDecoder("utf-8", { fatal: false }).decode(body);
 }
@@ -91,6 +141,55 @@ function looksLikeHtmlShell(body: Uint8Array): boolean {
   return head.startsWith("<!doctype") || head.startsWith("<html");
 }
 
+/** Non-HTTP URI schemes (mailto:, tel:, javascript:, etc.) that cannot be fetched as web docs. */
+export function isNonHttpScheme(url: string): boolean {
+  return /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url) && !/^https?:\/\//i.test(url);
+}
+
+/**
+ * Streamable HTTP / SSE MCP server endpoints intentionally respond with
+ * 401 (auth required), 405 (POST-only), or 406 (Accept negotiation) to plain GETs.
+ */
+export function isMcpEndpoint(url: string): boolean {
+  try {
+    const u = new URL(url);
+    return (
+      u.hostname.toLowerCase().startsWith("mcp.") ||
+      /\/mcp(?:\/|$)/i.test(u.pathname)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * GitHub/GitLab web viewer `blob` URLs (e.g. github.com/org/repo/blob/main/README.md)
+ * intentionally render an HTML page even when the path ends with `.md`.
+ */
+export function isCodeHostBlobUrl(url: string): boolean {
+  try {
+    const u = new URL(url);
+    const host = u.hostname.toLowerCase();
+    if (host === "github.com" || host === "www.github.com") {
+      return /^\/[^/]+\/[^/]+\/blob\//.test(u.pathname);
+    }
+    if (host === "gitlab.com" || host === "www.gitlab.com") {
+      return /\/-\/blob\//.test(u.pathname);
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function urlPathnameEndsWithMd(url: string): boolean {
+  try {
+    return new URL(url).pathname.toLowerCase().endsWith(".md");
+  } catch {
+    return url.toLowerCase().endsWith(".md");
+  }
+}
+
 function classify(
   link: LlmsTxtLink,
   res: FetchResult,
@@ -98,8 +197,17 @@ function classify(
 ): UrlResult {
   const problems: string[] = [];
   const trimmedBytes = bodyText(res.body).trim().length;
+  let skipped: boolean | undefined;
+  let skipReason: string | undefined;
 
-  if (res.status === null) {
+  if (
+    res.status !== null &&
+    (res.status === 401 || res.status === 405 || res.status === 406) &&
+    isMcpEndpoint(link.url)
+  ) {
+    skipped = true;
+    skipReason = `mcp-endpoint (http-${res.status})`;
+  } else if (res.status === null) {
     problems.push(`fetch-error: ${res.error}`);
   } else if (res.status !== 200) {
     problems.push(`http-${res.status}`);
@@ -107,11 +215,15 @@ function classify(
     problems.push("zero-byte-body");
   } else if (trimmedBytes < minBodyBytes) {
     problems.push(`near-empty-body (${trimmedBytes} bytes)`);
-  } else if (link.url.endsWith(".md") && looksLikeHtmlShell(res.body)) {
+  } else if (
+    urlPathnameEndsWithMd(link.url) &&
+    looksLikeHtmlShell(res.body) &&
+    !isCodeHostBlobUrl(link.url)
+  ) {
     problems.push("md-url-serves-html");
   }
 
-  return {
+  const result: UrlResult = {
     url: link.url,
     title: link.title,
     line: link.line,
@@ -120,6 +232,14 @@ function classify(
     bytes: res.body.length,
     problems,
   };
+  if (res.finalUrl && res.finalUrl !== link.url) {
+    result.finalUrl = res.finalUrl;
+  }
+  if (skipped) {
+    result.skipped = true;
+    result.skipReason = skipReason;
+  }
+  return result;
 }
 
 async function pool<T, R>(
@@ -172,10 +292,27 @@ export async function checkText(
   const timeoutMs = options.timeoutMs ?? 15_000;
   const userAgent = options.userAgent ?? DEFAULT_UA;
   const minBodyBytes = options.minBodyBytes ?? 100;
+  const retries = options.retries ?? 1;
+  const retryDelayMs = options.retryDelayMs ?? 1_000;
 
   const checked = await pool(picked, options.concurrency ?? 8, async (link) => {
+    if (isNonHttpScheme(link.url)) {
+      const scheme = link.url.slice(0, link.url.indexOf(":") + 1).toLowerCase();
+      return {
+        url: link.url,
+        title: link.title,
+        line: link.line,
+        status: null,
+        contentType: "",
+        bytes: 0,
+        skipped: true,
+        skipReason: `non-http-scheme (${scheme})`,
+        problems: [],
+      };
+    }
+
     let target = link;
-    if (!/^https?:\/\//.test(link.url)) {
+    if (!/^https?:\/\//i.test(link.url)) {
       try {
         target = { ...link, url: new URL(link.url, source).toString() };
       } catch {
@@ -184,7 +321,13 @@ export async function checkText(
     }
     return classify(
       target,
-      await fetchUrl(target.url, timeoutMs, userAgent),
+      await fetchWithRetry(
+        target.url,
+        timeoutMs,
+        userAgent,
+        retries,
+        retryDelayMs
+      ),
       minBodyBytes
     );
   });
@@ -206,10 +349,12 @@ export async function checkSite(
   options: CheckOptions = {}
 ): Promise<SiteReport> {
   const source = resolveSource(target);
-  const res = await fetchUrl(
+  const res = await fetchWithRetry(
     source,
     options.timeoutMs ?? 15_000,
-    options.userAgent ?? DEFAULT_UA
+    options.userAgent ?? DEFAULT_UA,
+    options.retries ?? 1,
+    options.retryDelayMs ?? 1_000
   );
 
   const sourceProblems: string[] = [];

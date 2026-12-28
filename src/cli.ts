@@ -60,8 +60,10 @@ function printReport(report: SiteReport, json: boolean): number {
       for (const p of report.sourceProblems) console.log(`  ✗ ${p}`);
       return 1;
     }
+    const skippedCount = report.checked.filter((r) => r.skipped).length;
+    const skippedNote = skippedCount > 0 ? `, ${skippedCount} skipped` : "";
     console.log(
-      `  ${report.totalLinks} links listed, ${report.checked.length} checked`
+      `  ${report.totalLinks} links listed, ${report.checked.length} checked${skippedNote}`
     );
     for (const issue of report.lint) {
       const mark = issue.severity === "error" ? "✗" : "⚠";

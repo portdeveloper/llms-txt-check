@@ -89,7 +89,17 @@ export function lint(
       seen.set(link.url, link.line);
     }
 
-    if (!/^https?:\/\//.test(link.url)) {
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(link.url) && !/^https?:\/\//i.test(link.url)) {
+      issues.push({
+        rule: "non-http-url",
+        severity: "warning",
+        message: `URL uses a non-HTTP scheme and cannot be fetched: ${link.url}`,
+        line: link.line,
+      });
+      continue;
+    }
+
+    if (!/^https?:\/\//i.test(link.url)) {
       // VitePress's generator emits relative URLs; resolvable against a
       // known origin, so only fatal when there is nothing to resolve with.
       issues.push({

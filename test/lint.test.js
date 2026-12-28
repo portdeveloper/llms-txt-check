@@ -40,3 +40,12 @@ test("clean file has no issues", () => {
     "# T\n\n> Summary.\n\n## S\n\n- [a](https://a.com/x): desc\n";
   assert.deepEqual(rules(text, { origin: "https://a.com" }), []);
 });
+
+test("flags mailto/non-http schemes as non-http-url warning, not relative-url error", () => {
+  const text = "# T\n\n## S\n\n- [Sales](mailto:sales@example.com): Contact\n";
+  const issues = lint(parse(text), { origin: "https://example.com" });
+  const issue = issues.find((i) => i.rule === "non-http-url");
+  assert.ok(issue);
+  assert.equal(issue.severity, "warning");
+  assert.ok(!issues.some((i) => i.rule === "relative-url"));
+});
